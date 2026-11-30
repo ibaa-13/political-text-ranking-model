@@ -167,7 +167,7 @@ Luna and Qwen select pairs independently, so they may not evaluate the exact sam
 python ./src/03_comparision/04_compare_pairwise_models.py
 ```
 
-This writes `output/comparisons_qwen/luna_qwen_pair_agreement.csv` with each overlapping pair in canonical text-ID order, both model decisions, and an agreement flag. The summary reports raw agreement on those shared pairs. Compare the overall per-text ranking diagnostics separately with the visualization script above.
+This writes `output/comparisons_qwen/luna_qwen_pair_agreement.csv` with each overlapping pair in canonical text-ID order, both model decisions, and an agreement flag. It also creates `output/comparisons_qwen/luna_qwen_model_comparison.png`: a score scatterplot and a confusion matrix for decisions on shared pairs. The summary reports raw agreement on those shared pairs.
 
 You can override an option while keeping the other defaults, for example:
 
