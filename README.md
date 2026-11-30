@@ -8,6 +8,8 @@ This project prepares excerpts from the US Congressional Record, filters texts t
 - `src/01_prepare_data.py`: keeps Democratic and Republican speeches, removes short interventions, splits speeches into excerpts of about 60–160 words, and adds metadata and DW-NOMINATE scores.
 - `src/02_filter/`: YES/NO filtering and comparison between evaluators.
 - `src/03_comparision/01_compare_texts.py`: initial ideology scores and pairwise comparisons with GPT-6 Luna.
+- `src/03_comparision/01_compare_texts_qwen.py`: the same pairwise workflow with local Qwen inference.
+- `src/03_comparision/04_compare_pairwise_models.py`: aligns shared Luna/Qwen pairs and reports decision agreement.
 - `src/03_comparision/02_test_position_bias.py`: checks whether reversing pair order changes the result.
 - `src/03_comparision/03_visualize_comparison_graph.py`: creates ranking diagnostics from the saved graph and comparison CSVs.
 - `data/raw/`: downloaded source data.
@@ -33,14 +35,14 @@ The first script downloads about 700 MB of source data. The second writes `data/
 
 ### 1. Filter with Qwen on Euler
 
-`src/02_filter/01_qwen_filter.py` randomly samples 300 excerpts and compares the model's continuation scores for `YES` and `NO` to decide whether a text clearly expresses a position that can be placed on the US left–right spectrum. It labels a text `YES` only when the relative probability of YES versus NO is at least 95%; otherwise it labels it `NO`. The author's party is not used to determine the label.
+`src/02_filter/01_qwen_filter.py` samples 300 excerpts by default and compares the model's continuation scores for `YES` and `NO` to decide whether a text clearly expresses a position that can be placed on the US left–right spectrum. It labels a text `YES` only when the relative probability of YES versus NO is at least 95%; otherwise it labels it `NO`. The author's party is not used to determine the label. `--n-texts` is the target total: if the output CSV already has fewer rows, Qwen keeps those labels and adds only enough new texts to reach the target. It also saves after each newly classified text so a later run can resume.
 
-Defaults: model `Qwen/Qwen3-14B`, 300 texts, and `cuda`. On CPU, override this with `--device cpu`. The output CSV retains the original metadata and adds the label, scores, confidence, model, and device. The script writes `~/ideological_qwen_results.csv`.
+Defaults: model `Qwen/Qwen3-14B`, 300 texts, and `cuda`. On CPU, override this with `--device cpu`. The output CSV retains the original metadata and adds the label, scores, confidence, model, and device. The script reads and extends `~/ideological_qwen_results.csv`; keep that file on Euler between jobs. Set a different persistent path with `--output` if needed. For example, `python ~/01_qwen_filter.py --n-texts 1000` targets 1,000 total texts, not 1,000 additional texts.
 
-The Euler job is defined in `src/02_filter/qwen_euler.sbatch`. After copying both files to Euler, submit it with:
+The Euler job is defined in `src/02_filter/qwen_euler.sbatch`. After copying both files to Euler, submit it with `N_TEXTS` set to the desired total. For example, to grow the existing sample to 600 texts:
 
 ```bash
-sbatch ~/qwen_euler.sbatch
+sbatch --export=ALL,N_TEXTS=600 ~/qwen_euler.sbatch
 ```
 
 For example, from PowerShell, copy the files with:
@@ -79,7 +81,7 @@ OpenAI may occasionally reject a request with an HTTP 400 message saying the pro
 
 ### 3. Blind review in Codex
 
-`src/02_filter/03_prepare_codex_review.py` creates `output/filtered_texts/codex_review.csv`, containing `review_id`, the text, and empty columns for a label and note. It omits the party and Qwen/Luna labels to keep the review blind.
+`src/02_filter/03_prepare_codex_review.py` creates `output/filtered_texts/codex_review.csv`, containing stable `para_id`, `review_id`, the text, and columns for a label and note. It omits the party and Qwen/Luna labels to keep the review blind. Rerunning it keeps completed labels and notes for existing texts and adds blank rows for new texts.
 
 ```powershell
 python ./src/02_filter/03_prepare_codex_review.py
@@ -108,7 +110,7 @@ This script does not create Excel files.
 
 `src/03_comparision/01_compare_texts.py` starts from Luna's CSV and selects rows with `luna_label=YES`. It first assigns each text a `text_id` and asks GPT-6 Luna for an independent score from 0 (left) to 100 (right), sending one excerpt per API request to avoid cross-text influence. It then compares pairs and requests one of four choices: `A`, `B`, `TIE`, or `UNCLEAR`.
 
-The defaults are Luna's CSV above, model `gpt-6-luna`, 5,000 successful comparisons (maximum 5,000), up to 50 independent requests in flight, a 0.04-second spacing between request starts, and seed 42. These settings target high throughput under the Build limits shown for the project (5,000 RPM, 2,000,000 TPM, and 20,000,000 TPD), while leaving headroom under the token-per-minute limit. The model's actual limits are organization/project-specific; check **Settings > Organization > Limits** if the API returns rate-limit errors. New pairs are each sent in their own API request with `reasoning.effort=medium` and an output-token allowance for reasoning plus the single-label response. Existing comparison rows are retained with their original metadata; new comparisons are marked `request_mode=single_pair`, `reasoning_effort=medium`. Concurrent requests are scheduled in disjoint waves, so a text appears no more than once in a wave. A/B order is randomized. Already evaluated pairs are not repeated. To reduce comparisons that may be implied by transitivity, the script gives ten times less selection weight to pairs connected by a directed path of up to three edges; these pairs can still be selected to check preferences.
+The defaults are Luna's CSV above, model `gpt-6-luna`, 5,000 successful comparisons, up to 50 independent requests in flight, a 0.04-second spacing between request starts, and seed 42. `--max-comparisons` is the target total and may be set above 5,000. Existing texts, IDs, individual scores, and comparison rows are retained; newly accepted texts are appended with new IDs, and only unseen pairs are requested. Texts with no successful comparison are prioritized, and the script stops with an error if the target is too low to include every text at least once. Concurrent requests are scheduled in disjoint waves, so a text appears no more than once in a wave. A/B order is randomized. To reduce comparisons that may be implied by transitivity, the script gives ten times less selection weight to pairs connected by a directed path of up to three edges; these pairs can still be selected to check preferences.
 
 The scoring and pairwise prompts are constants at the top of the script. Each scoring request contains one excerpt and asks Luna to return only one numeric score, without IDs or explanation. Missing scores are requested in parallel, saved to `texts.csv` as they complete, and retried on a later run if any requests fail. Each pairwise request contains exactly one pair and asks Luna to return only `A`, `B`, `TIE`, or `UNCLEAR`. Multiple independent requests can run concurrently; the request-start spacing helps stay within the account's rate limit. Temporary 429/503 and connection errors are retried with backoff, honoring a numeric `Retry-After` header when supplied. The script saves each result as soon as it completes.
 
@@ -129,11 +131,51 @@ It creates these files in `output/comparisons/`:
 
 Each completed comparison is saved as soon as its request returns, and a run can resume with the same output directory. Temporary API failures such as HTTP 429/503 are retried up to five times with increasing waits, honoring a numeric `Retry-After` header when supplied. If OpenAI rejects a pair with a 400 prompt-policy error, the script prints that pair and records its full request in `blocked_prompts.json`, without assigning a label. It continues with other pairs; the rejected pair is skipped only for the current run, is not persisted as an exclusion, and may be selected again in a later run. A rejected request changes the selection sequence so a relaunch does not immediately send the same request again. The target counts successful comparisons, not rejected requests. Use a different output directory if the input texts or model change. Initial scores are not recalculated from pairwise results. `TIE` results are retained for a possible Davidson model; `UNCLEAR` is not a tie. Fitting Bradley–Terry/Davidson is not implemented yet.
 
+### Run the same pairwise comparison with Qwen
+
+`src/03_comparision/01_compare_texts_qwen.py` reads the Luna results and uses the same `luna_label=YES` texts as the Luna pairwise job. This keeps the text pool and IDs aligned, so the two `comparisons.csv` files can be compared directly. Qwen3-14B runs in thinking mode for both its independent 0–100 scores and A/B/TIE/UNCLEAR pair decisions. Inference runs locally on the Euler GPU; pairs are processed sequentially and saved one by one. The script resumes from its existing CSVs, preserves IDs and scores, appends new texts, and skips pairs already evaluated. It prioritizes texts with no successful comparison and stops with an error if the target is too low to include every text at least once. Its results are stored in `comparisons_qwen/`.
+
+Copy the script, job file, and current Luna results to Euler:
+
+```powershell
+scp ./src/03_comparision/01_compare_texts_qwen.py iotero@euler.ethz.ch:~/01_compare_texts_qwen.py
+scp ./src/03_comparision/qwen_compare_euler.sbatch iotero@euler.ethz.ch:~/qwen_compare_euler.sbatch
+scp ./output/filtered_texts/ideological_luna_results.csv iotero@euler.ethz.ch:~/ideological_luna_results.csv
+```
+
+Then submit the job from Euler:
+
+```bash
+sbatch --export=ALL,MAX_COMPARISONS=5000 ~/qwen_compare_euler.sbatch
+```
+
+Results are written to `~/comparisons_qwen/` on Euler. Keep that directory there to resume later; increase `MAX_COMPARISONS` to extend the run. Copy the results back when finished:
+
+```powershell
+scp -r iotero@euler.ethz.ch:~/comparisons_qwen ./output/comparisons_qwen
+```
+
+The folder contains the same core filenames as Luna's output: `texts.csv`, `comparisons.csv`, and graph PNG, GraphML, and pickle files. Generate Qwen's diagnostics with:
+
+```powershell
+python ./src/03_comparision/03_visualize_comparison_graph.py --graph ./output/comparisons_qwen/comparison_graph.pkl --texts ./output/comparisons_qwen/texts.csv --comparisons ./output/comparisons_qwen/comparisons.csv --image ./output/comparisons_qwen/comparison_diagnostics.png --summary ./output/comparisons_qwen/pairwise_node_summary.csv
+```
+
+Luna and Qwen select pairs independently, so they may not evaluate the exact same pairs. After copying both result folders locally, align the shared pairs and calculate decision agreement with:
+
+```powershell
+python ./src/03_comparision/04_compare_pairwise_models.py
+```
+
+This writes `output/comparisons_qwen/luna_qwen_pair_agreement.csv` with each overlapping pair in canonical text-ID order, both model decisions, and an agreement flag. The summary reports raw agreement on those shared pairs. Compare the overall per-text ranking diagnostics separately with the visualization script above.
+
 You can override an option while keeping the other defaults, for example:
 
 ```powershell
 python ./src/03_comparision/01_compare_texts.py --concurrency 5 --max-comparisons 1000
 ```
+
+To extend an existing run, use the same output directory and set the new total target, for example `--max-comparisons 8000`. The script keeps the saved text IDs and scores, appends additional `luna_label=YES` texts from the updated Luna CSV, and requests unseen pairs until 8,000 successful comparisons are present or the unique pair pool is exhausted.
 
 To test position bias, `src/03_comparision/02_test_position_bias.py` samples up to 100 completed pairs from `comparisons.csv`, reverses the A/B presentation, and makes one independent Luna request per pair, with up to 50 requests in flight and 0.04 seconds between request starts. A wave never repeats a text, and each request uses the same reasoning effort as its original comparison. It maps the reversed choice back to the original text IDs, compares it with the saved decision, and reports the agreement percentage overall and by effort. Results and a summary are saved as `output/comparisons/position_bias_test.csv` and `output/comparisons/position_bias_summary.csv`. The sample uses seed 42 by default; reruns resume the same sample and reject an existing result file if it belongs to a different sample. Run the bias test separately from the main comparison job so both processes do not compete for the same API rate limits.
 
@@ -155,7 +197,7 @@ By default it writes `output/comparisons/comparison_diagnostics.png` and `output
 
 ## Dependencies and API keys
 
-API scripts require the `openai` package and a valid `OPENAI_API_KEY`. CSV scripts use `pandas`; corpus preparation also requires Parquet support. The Euler Qwen job uses `~/venvs/political-pairs` and its PyTorch, Transformers, and quantization packages. The pairwise script also requires `networkx` and `matplotlib`.
+API scripts require the `openai` package and a valid `OPENAI_API_KEY`. CSV scripts use `pandas`; corpus preparation also requires Parquet support. The Euler Qwen jobs use `~/venvs/political-pairs` and its PyTorch, Transformers, and quantization packages. Pairwise scripts also require `networkx` and `matplotlib`.
 
 Install packages in the environment where each script runs. Do not put the API key in source files or CSVs.
 

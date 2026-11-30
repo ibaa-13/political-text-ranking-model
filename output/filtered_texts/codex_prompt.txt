@@ -1,0 +1,3 @@
+Classify each text independently. Set codex_label to YES only when the excerpt itself clearly expresses a substantive position that can be placed on the US left–right ideological spectrum. Use NO if it is descriptive, procedural, ceremonial, mixed, or ambiguous; if it discusses a political topic without expressing a position; or if there is not enough evidence to place it. Do not infer a position from the speaker’s party or identity.
+
+Preserve every row and column, including review_id and para_id, without changing their values. You may add a brief note in codex_note. Return the complete CSV, not just the classified rows.

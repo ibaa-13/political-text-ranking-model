@@ -40,16 +40,22 @@ def main():
         raise ValueError("Qwen CSV must contain para_id, qwen_label, text, and party columns")
     if not {"para_id", "luna_label"}.issubset(api.columns):
         raise ValueError("Luna API CSV must contain para_id and luna_label columns")
-    if not {"review_id", "codex_label"}.issubset(codex.columns):
-        raise ValueError("Codex review CSV must contain review_id and codex_label")
-    if len(codex) != len(qwen):
-        raise ValueError("Codex review row count differs from the Qwen input")
+    if "codex_label" not in codex.columns or not ("para_id" in codex.columns or "review_id" in codex.columns):
+        raise ValueError("Codex review CSV must contain codex_label and either para_id or review_id")
 
     qwen = qwen.copy()
     qwen["review_id"] = range(1, len(qwen) + 1)
     api_labels = api[["para_id", "luna_label"]].drop_duplicates("para_id")
     final = qwen.merge(api_labels, on="para_id", how="left", validate="one_to_one")
-    final = final.merge(codex[["review_id", "codex_label"]], on="review_id", how="left", validate="one_to_one")
+    if "para_id" in codex.columns:
+        codex_labels = codex[["para_id", "codex_label"]].drop_duplicates("para_id")
+        final = final.merge(codex_labels, on="para_id", how="left", validate="one_to_one")
+    else:
+        legacy = codex[["review_id", "codex_label"]].copy()
+        legacy["review_id"] = pd.to_numeric(legacy["review_id"], errors='raise').astype(int)
+        if legacy["review_id"].duplicated().any() or (legacy["review_id"] < 1).any() or (legacy["review_id"] > len(qwen)).any():
+            raise ValueError("Legacy Codex review has duplicate or out-of-range review_id values")
+        final = final.merge(legacy, on="review_id", how="left", validate="one_to_one")
     for col in ("qwen_label", "luna_label", "codex_label"):
         final[col] = final[col].astype("string").str.upper().str.strip()
     final["party"] = final["party"].astype("string").str.upper().str.strip()

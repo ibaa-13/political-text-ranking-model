@@ -221,28 +221,53 @@ def main():
     p.add_argument('--input', type=Path, default=Path('output/filtered_texts/ideological_luna_results.csv'))
     p.add_argument('--output', type=Path, default=Path('output/comparisons'))
     p.add_argument('--model', default='gpt-6-luna')
-    p.add_argument('--max-comparisons', type=int, default=5000)
+    p.add_argument('--max-comparisons', type=int, default=15000, help='target total successful comparisons; existing results count toward this target')
     p.add_argument('--concurrency', type=int, default=50, help='number of independent API requests in flight')
     p.add_argument('--request-interval', type=float, default=0.04, help='minimum seconds between API request starts')
     p.add_argument('--seed', type=int, default=42)
     args = p.parse_args()
-    if not 1 <= args.max_comparisons <= 5000 or args.concurrency < 1 or args.request_interval < 0:
-        p.error('Use 1..5000 comparisons, positive concurrency, and a non-negative request interval')
+    if args.max_comparisons < 1 or args.concurrency < 1 or args.request_interval < 0:
+        p.error('Use a positive comparison target and concurrency, and a non-negative request interval')
     args.output.mkdir(parents=True, exist_ok=True)
     source = pd.read_csv(args.input)
     texts = source[source['luna_label'].astype(str).str.strip().str.upper() == 'YES'].copy().reset_index(drop=True)
-    texts.insert(0, 'text_id', range(1, len(texts) + 1))
     if len(texts) < 2 or texts['text'].isna().any():
         raise ValueError('Need at least two YES texts, with nonempty text')
+    if 'para_id' in texts.columns and texts['para_id'].duplicated().any():
+        raise ValueError('Input contains duplicate para_id values')
     text_path = args.output / 'texts.csv'
     pair_path = args.output / 'comparisons.csv'
     blocked_path = args.output / 'blocked_prompts.json'
     if text_path.exists():
         saved = pd.read_csv(text_path)
-        if saved['text'].tolist() != texts['text'].tolist() or not saved['model'].eq(args.model).all():
-            raise ValueError('Input/model changed: choose a new --output directory')
-        texts = saved
+        if not {'text_id', 'text', 'ideology_score', 'model'}.issubset(saved.columns):
+            raise ValueError('Existing texts.csv is missing required columns')
+        if not saved['model'].eq(args.model).all():
+            raise ValueError('Model changed: choose a new --output directory')
+        if 'para_id' not in saved.columns or 'para_id' not in texts.columns:
+            if saved['text'].tolist() != texts['text'].tolist():
+                raise ValueError('Input changed and para_id is unavailable; choose a new --output directory')
+            texts = saved
+        else:
+            if saved['para_id'].duplicated().any():
+                raise ValueError('Existing texts.csv contains duplicate para_id values')
+            current = texts.set_index('para_id', drop=False)
+            missing = set(saved['para_id']) - set(current.index)
+            if missing:
+                raise ValueError('Previously scored texts are missing from the current Luna YES input')
+            # Retain prior IDs/scores, then append newly accepted texts with stable new IDs.
+            saved_by_id = saved.set_index('para_id', drop=False)
+            old_ids = set(saved_by_id.index)
+            for row in saved.itertuples(index=False):
+                if str(current.at[row.para_id, 'text']) != str(row.text):
+                    raise ValueError(f'Text changed for previously scored para_id {row.para_id}; use a new --output directory')
+            additions = texts[~texts['para_id'].isin(old_ids)].copy()
+            additions['text_id'] = range(int(saved['text_id'].max()) + 1, int(saved['text_id'].max()) + 1 + len(additions))
+            additions['ideology_score'] = float('nan')
+            additions['model'] = args.model
+            texts = pd.concat([saved, additions], ignore_index=True, sort=False)
     else:
+        texts.insert(0, 'text_id', range(1, len(texts) + 1))
         texts['ideology_score'] = float('nan')
         texts['model'] = args.model
     client = OpenAI(max_retries=0)
@@ -299,6 +324,18 @@ def main():
     rng = random.Random(args.seed + len(blocked_prompts))
     possible_pairs = len(ids) * (len(ids) - 1) // 2
     limit = min(args.max_comparisons, possible_pairs)
+    compared_ids = {
+        int(text_id)
+        for r in records
+        for text_id in (r['text_A_id'], r['text_B_id'])
+    }
+    uncovered = set(ids) - compared_ids
+    minimum_for_coverage = (len(uncovered) + 1) // 2
+    if uncovered and len(records) + minimum_for_coverage > limit:
+        raise ValueError(
+            f'Target {limit} is too low to include all {len(ids)} texts at least once. '
+            f'Increase --max-comparisons to at least {len(records) + minimum_for_coverage}.'
+        )
     terminal_error = None
     pacer = RequestPacer(args.request_interval)
     try:
@@ -310,11 +347,21 @@ def main():
                 rng.shuffle(available)
                 while available and len(records) < limit and len(used) < possible_pairs:
                     wave = []
+                    compared_ids = {
+                        int(text_id)
+                        for r in records
+                        for text_id in (r['text_A_id'], r['text_B_id'])
+                    }
                     while len(available) >= 2 and len(wave) < min(args.concurrency, limit - len(records)):
-                        a = available.pop()
+                        unseen_available = [text_id for text_id in available if text_id not in compared_ids]
+                        a = rng.choice(unseen_available) if unseen_available else available[-1]
+                        available.remove(a)
                         candidates = [b for b in available if tuple(sorted((a, b))) not in used]
                         if not candidates:
                             continue
+                        unseen_candidates = [b for b in candidates if b not in compared_ids]
+                        if unseen_candidates:
+                            candidates = unseen_candidates
                         reachable = set(nx.single_source_shortest_path_length(graph, a, cutoff=3))
                         ancestors = set(nx.single_source_shortest_path_length(graph.reverse(copy=False), a, cutoff=3))
                         b = rng.choices(candidates, weights=[.1 if b in reachable or b in ancestors else 1 for b in candidates])[0]
@@ -375,6 +422,14 @@ def main():
             pickle.dump(graph, handle, protocol=pickle.HIGHEST_PROTOCOL)
         draw(graph, texts, args.output)
         nx.write_graphml(graph, args.output / 'comparison_graph.graphml')
+    compared_ids = {
+        int(text_id)
+        for r in records
+        for text_id in (r['text_A_id'], r['text_B_id'])
+    }
+    uncovered = sorted(set(ids) - compared_ids)
+    if uncovered:
+        raise RuntimeError(f'Could not include every text in a successful comparison. Uncovered text IDs: {uncovered}')
     if len(records) < limit:
         print(f'Pair pool exhausted: completed {len(records)}/{limit} successful comparisons.', flush=True)
     else:

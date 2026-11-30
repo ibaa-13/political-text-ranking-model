@@ -68,6 +68,7 @@ def main():
     data["luna_model"] = MODEL
 
     args.output_csv.parent.mkdir(parents=True, exist_ok=True)
+    data.to_csv(args.output_csv, index=False)
     client = OpenAI()
     for i in range(len(data)):
         if data.at[i, "luna_label"] in {"YES", "NO"}:

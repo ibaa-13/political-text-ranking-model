@@ -90,8 +90,9 @@ def load_model(model_name, requested_device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="Qwen/Qwen3-14B", help="Hugging Face model ID")
-    parser.add_argument("--n-texts", type=int, default=300, help="number of random texts to classify")
+    parser.add_argument("--n-texts", type=int, default=300, help="target total number of texts to classify")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="cuda")
+    parser.add_argument("--output", type=Path, default=OUTPUT_PATH, help="CSV to resume and extend")
     args = parser.parse_args()
     if args.n_texts < 1:
         parser.error("--n-texts must be positive")
@@ -104,13 +105,49 @@ def main():
     if not required.issubset(data.columns):
         raise ValueError(f"Input is missing required columns: {sorted(required - set(data.columns))}")
     data = data.dropna(subset=["para_id", "text"])
-    if len(data) < args.n_texts:
-        raise ValueError(f"Requested {args.n_texts} texts but only {len(data)} are available")
-    data = data.sample(n=args.n_texts, random_state=SEED).reset_index(drop=True)
+    if data["para_id"].duplicated().any():
+        raise ValueError("Input corpus contains duplicate para_id values")
+
+    if args.output.exists():
+        saved = pd.read_csv(args.output)
+        if not {"para_id", "text", "qwen_label"}.issubset(saved.columns):
+            raise ValueError(f"Existing output is missing required columns: {args.output}")
+        if saved["para_id"].duplicated().any():
+            raise ValueError("Existing Qwen output contains duplicate para_id values")
+        unknown_ids = set(saved["para_id"]) - set(data["para_id"])
+        if unknown_ids:
+            raise ValueError("Existing Qwen output contains para_id values absent from the input corpus")
+        current_texts = data.set_index("para_id")["text"]
+        for row in saved[["para_id", "text"]].itertuples(index=False):
+            if str(current_texts.loc[row.para_id]) != str(row.text):
+                raise ValueError(f"Text changed for previously classified para_id {row.para_id}")
+        # Keep all prior rows and their labels; only draw new IDs when the target grows.
+        existing_ids = set(saved["para_id"])
+        remaining = data[~data["para_id"].isin(existing_ids)]
+        n_new = max(0, args.n_texts - len(saved))
+        if len(remaining) < n_new:
+            raise ValueError(f"Need {n_new} additional texts but only {len(remaining)} are available")
+        additions = remaining.sample(n=n_new, random_state=SEED).reset_index(drop=True) if n_new else remaining.head(0).copy()
+        data = pd.concat([saved, additions], ignore_index=True, sort=False)
+        print(f"Resuming with {len(saved)} saved texts; adding {n_new} (target {args.n_texts}).", flush=True)
+    else:
+        if len(data) < args.n_texts:
+            raise ValueError(f"Requested {args.n_texts} texts but only {len(data)} are available")
+        data = data.sample(n=args.n_texts, random_state=SEED).reset_index(drop=True)
+
+    pending = data["qwen_label"].isna() if "qwen_label" in data.columns else pd.Series(True, index=data.index)
+    if "qwen_label" not in data.columns:
+        data["qwen_label"] = ""
+    pending |= ~data["qwen_label"].astype(str).str.upper().isin(["YES", "NO"])
+    if not pending.any():
+        print(f"Target already reached: {len(data)} texts are labeled in {args.output}.", flush=True)
+        return
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    data.to_csv(args.output, index=False)
     tokenizer, model, device = load_model(args.model, args.device)
 
-    labels, yes_scores, no_scores, yes_confidence = [], [], [], []
-    for i, text in enumerate(data["text"].astype(str), start=1):
+    for i in data.index[pending]:
+        text = str(data.at[i, "text"])
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": f"Does this excerpt clearly express a position placeable on the US left-right ideological scale? Answer with exactly YES or NO.\n\nExcerpt:\n{text}\n\nLabel:"},
@@ -132,23 +169,19 @@ def main():
             raise RuntimeError(f"Non-finite YES/NO score at excerpt {i}; stopping.")
         a, b = math.exp(yes - max(yes, no)), math.exp(no - max(yes, no))
         p_yes = a / (a + b)
-        labels.append("YES" if p_yes >= YES_THRESHOLD else "NO")
-        yes_scores.append(yes)
-        no_scores.append(no)
-        yes_confidence.append(p_yes)
-        if i % 10 == 0 or i == len(data):
-            print(f"Classified {i}/{len(data)}", flush=True)
+        data.at[i, "qwen_label"] = "YES" if p_yes >= YES_THRESHOLD else "NO"
+        data.at[i, "qwen_yes_logprob"] = yes
+        data.at[i, "qwen_no_logprob"] = no
+        data.at[i, "qwen_yes_confidence"] = p_yes
+        data.at[i, "qwen_model"] = args.model
+        data.at[i, "qwen_device"] = device
+        data.at[i, "qwen_prompt_version"] = "clear-left-right-v2-95pct"
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        data.to_csv(args.output, index=False)
+        completed = int(data["qwen_label"].astype(str).str.upper().isin(["YES", "NO"]).sum())
+        print(f"Classified {completed}/{len(data)}", flush=True)
 
-    data["qwen_label"] = labels
-    data["qwen_yes_logprob"] = yes_scores
-    data["qwen_no_logprob"] = no_scores
-    data["qwen_yes_confidence"] = yes_confidence
-    data["qwen_model"] = args.model
-    data["qwen_device"] = device
-    data["qwen_prompt_version"] = "clear-left-right-v2-95pct"
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    data.to_csv(OUTPUT_PATH, index=False)
-    print(f"Saved {len(data)} rows to {OUTPUT_PATH}; {data['qwen_label'].value_counts().to_dict()}", flush=True)
+    print(f"Saved {len(data)} rows to {args.output}; {data['qwen_label'].value_counts().to_dict()}", flush=True)
 
 
 if __name__ == "__main__":
