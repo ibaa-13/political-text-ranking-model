@@ -4,6 +4,7 @@ Run from the project root (normally on Euler with a GPU):
     python src/03_comparision/01_compare_texts_qwen.py --max-comparisons 5000
 """
 import argparse
+from datetime import datetime, timezone
 import json
 import pickle
 import random
@@ -36,6 +37,7 @@ PAIRWISE_PROMPT = (
     "one option, with no list or explanation."
 )
 REASONING_MODE = "thinking"
+RECOVERY_MAX_NEW_TOKENS = 4096
 
 
 def load_model(model_name, requested_device):
@@ -46,6 +48,7 @@ def load_model(model_name, requested_device):
         raise SystemExit("CUDA requested but unavailable. Use --device cpu or run on a GPU node.")
     print(f"Loading {model_name} on {torch.cuda.get_device_name(0) if device == 'cuda' else 'CPU'}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
+    tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     if device == "cuda":
@@ -66,59 +69,123 @@ def load_model(model_name, requested_device):
     return tokenizer, model.eval()
 
 
-def generate_answer(model, tokenizer, instruction, user_content, max_new_tokens=24):
+def generate_answers(model, tokenizer, instruction, user_contents, max_new_tokens):
     messages = [
-        {"role": "system", "content": instruction},
-        {"role": "user", "content": user_content},
+        [
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": user_content},
+        ]
+        for user_content in user_contents
     ]
     encoded = tokenizer.apply_chat_template(
         messages,
         add_generation_prompt=True,
         tokenize=True,
+        return_dict=True,
         return_tensors="pt",
+        padding=True,
         enable_thinking=True,
     )
-    if isinstance(encoded, dict):
-        input_ids = encoded["input_ids"]
-    else:
-        input_ids = encoded
-    input_ids = input_ids.to(model.get_input_embeddings().weight.device)
+    input_ids = encoded["input_ids"]
+    attention_mask = encoded.get("attention_mask", torch.ones_like(input_ids))
+    device = model.get_input_embeddings().weight.device
+    input_ids = input_ids.to(device)
+    attention_mask = attention_mask.to(device)
     with torch.inference_mode():
         output = model.generate(
             input_ids=input_ids,
-            attention_mask=torch.ones_like(input_ids),
+            attention_mask=attention_mask,
             do_sample=False,
             max_new_tokens=max_new_tokens,
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
         )
-    response = tokenizer.decode(output[0, input_ids.shape[1]:], skip_special_tokens=False)
-    # Keep only the final answer after Qwen's private reasoning segment.
-    if "</think>" in response:
-        response = response.rsplit("</think>", 1)[-1]
-    response = re.sub(r"<\|[^>]+\|>", "", response)
-    response = response.replace("<|im_end|>", "").strip()
-    return response
+    responses = tokenizer.batch_decode(output[:, input_ids.shape[1]:], skip_special_tokens=False)
+    cleaned = []
+    for response in responses:
+        # Keep only the final answer after Qwen's private reasoning segment.
+        if "</think>" in response:
+            response = response.rsplit("</think>", 1)[-1]
+        response = re.sub(r"<\|[^>]+\|>", "", response)
+        cleaned.append(response.replace("<|im_end|>", "").strip())
+    if len(cleaned) != len(user_contents):
+        raise RuntimeError(f"Expected {len(user_contents)} responses but received {len(cleaned)}")
+    return cleaned
 
 
-def score_text(model, tokenizer, text):
-    response = generate_answer(model, tokenizer, SCORE_PROMPT,
-                               json.dumps({"excerpt": text}, ensure_ascii=False), 1024)
+def is_cuda_oom(exc):
+    oom_type = getattr(torch.cuda, "OutOfMemoryError", ())
+    return (oom_type and isinstance(exc, oom_type)) or "out of memory" in str(exc).lower()
+
+
+def generate_answers_resilient(model, tokenizer, instruction, user_contents, max_new_tokens):
+    """Split failing batches down to single prompts and return per-prompt errors."""
+    try:
+        responses = generate_answers(model, tokenizer, instruction, user_contents, max_new_tokens)
+        return [(response, None) for response in responses]
+    except Exception as exc:
+        error_type = type(exc).__name__
+        error = RuntimeError(f"{error_type}: {str(exc).splitlines()[0][:500]}")
+        oom = is_cuda_oom(exc)
+        exc.__traceback__ = None
+        if oom and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        if len(user_contents) == 1:
+            return [(None, error)]
+        midpoint = len(user_contents) // 2
+        print(
+            f"Generation batch of {len(user_contents)} failed ({error_type}); retrying as smaller batches.",
+            flush=True,
+        )
+        first = generate_answers_resilient(
+            model, tokenizer, instruction, user_contents[:midpoint], max_new_tokens
+        )
+        second = generate_answers_resilient(
+            model, tokenizer, instruction, user_contents[midpoint:], max_new_tokens
+        )
+        return first + second
+
+
+def save_failed_request(path, stage, error, text_id=None, text_a_id=None, text_b_id=None):
+    error_message = str(error).splitlines()[0][:500]
+    row = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "stage": stage,
+        "text_id": text_id,
+        "text_A_id": text_a_id,
+        "text_B_id": text_b_id,
+        "error": error_message,
+    }
+    if path.exists():
+        prior = pd.read_csv(path)
+        failures = pd.concat([prior, pd.DataFrame([row])], ignore_index=True, sort=False)
+    else:
+        failures = pd.DataFrame([row])
+    failures.to_csv(path, index=False)
+
+
+def parse_score(response):
     match = re.fullmatch(r"\s*(\d{1,3}(?:\.\d+)?)\s*", response)
     if not match:
-        raise ValueError(f"Qwen returned an invalid ideology score: {response!r}")
+        raise ValueError("Qwen did not return a single numeric ideology score; the response may be truncated.")
     score = float(match.group(1))
     if not 0 <= score <= 100:
-        raise ValueError(f"Qwen score is outside 0..100: {response!r}")
+        raise ValueError("Qwen returned an ideology score outside the 0..100 range.")
     return score
 
 
-def compare_pair(model, tokenizer, text_a, text_b):
-    payload = json.dumps({"A": text_a, "B": text_b}, ensure_ascii=False)
-    response = generate_answer(model, tokenizer, PAIRWISE_PROMPT, payload, 2048).upper()
-    match = re.fullmatch(r"\s*(A|B|TIE|UNCLEAR)[.!]?\s*", response)
+def compare_pairs(model, tokenizer, pairs, content):
+    prompts = [json.dumps({"A": content[a], "B": content[b]}, ensure_ascii=False) for a, b in pairs]
+    return generate_answers(model, tokenizer, PAIRWISE_PROMPT, prompts, 2048)
+
+
+def parse_decision(response):
+    match = re.fullmatch(r"\s*(A|B|TIE|UNCLEAR)[.!]?\s*", response.upper())
     if not match:
-        raise ValueError(f"Qwen returned an invalid pairwise decision: {response!r}")
+        raise ValueError("Qwen did not return A, B, TIE, or UNCLEAR; the response may be truncated.")
     return match.group(1)
 
 
@@ -146,7 +213,10 @@ def draw_graph(graph, texts, output):
     colors = {"D": "#3977c3", "R": "#d6534f"}
     node_colors = [colors.get(party_by_id.get(node, ""), "#888888") for node in sample_graph]
     pos = {}
-    score_for_id = {node: float(scores.get(node, 50)) for node in sample_graph}
+    score_for_id = {
+        node: (float(scores[node]) if node in scores and pd.notna(scores[node]) else 50.0)
+        for node in sample_graph
+    }
     rng.shuffle(selected_ids)
     levels = [5 + 5 * i for i in range(19)]
     for node in selected_ids:
@@ -190,9 +260,11 @@ def main():
                         help="target total successful comparisons; existing results count toward this target")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="cuda")
+    parser.add_argument("--batch-size", type=int, default=4,
+                        help="independent prompts per GPU generation batch; reduce to 1 if GPU memory is insufficient")
     args = parser.parse_args()
-    if args.max_comparisons < 1:
-        parser.error("--max-comparisons must be positive")
+    if args.max_comparisons < 1 or args.batch_size < 1:
+        parser.error("--max-comparisons and --batch-size must be positive")
     args.output.mkdir(parents=True, exist_ok=True)
     source = pd.read_csv(args.input)
     if not {"luna_label", "text", "party"}.issubset(source.columns):
@@ -205,6 +277,7 @@ def main():
 
     text_path = args.output / "texts.csv"
     pair_path = args.output / "comparisons.csv"
+    failure_path = args.output / "failed_requests.csv"
     if text_path.exists():
         saved = pd.read_csv(text_path)
         if not {"text_id", "text", "ideology_score", "model"}.issubset(saved.columns):
@@ -267,14 +340,44 @@ def main():
         tokenizer, model = load_model(args.model, args.device)
         if pending_scores:
             texts.to_csv(text_path, index=False)
-            for i in pending_scores:
-                try:
-                    texts.at[i, "ideology_score"] = score_text(model, tokenizer, str(texts.at[i, "text"]))
-                except Exception as exc:
+            for start in range(0, len(pending_scores), args.batch_size):
+                score_batch = pending_scores[start:start + args.batch_size]
+                score_prompts = [
+                    json.dumps({"excerpt": str(texts.at[i, "text"])}, ensure_ascii=False)
+                    for i in score_batch
+                ]
+                score_results = generate_answers_resilient(
+                    model, tokenizer, SCORE_PROMPT, score_prompts, 1024
+                )
+                for i, (response, generation_error) in zip(score_batch, score_results):
+                    if generation_error is not None:
+                        save_failed_request(
+                            failure_path, "score_generation", generation_error,
+                            text_id=int(texts.at[i, "text_id"]),
+                        )
+                        print(f"Scoring failed for text_id {texts.at[i, 'text_id']}; saved for retry.", flush=True)
+                        continue
+                    try:
+                        texts.at[i, "ideology_score"] = parse_score(response)
+                    except Exception as exc:
+                        print(f"No final score for text_id {texts.at[i, 'text_id']} within 1024 tokens; retrying with a larger reasoning budget.", flush=True)
+                        retry_prompt = json.dumps({"excerpt": str(texts.at[i, "text"])}, ensure_ascii=False)
+                        retry_response, retry_error = generate_answers_resilient(
+                            model, tokenizer, SCORE_PROMPT, [retry_prompt], RECOVERY_MAX_NEW_TOKENS
+                        )[0]
+                        try:
+                            if retry_error is not None:
+                                raise retry_error
+                            texts.at[i, "ideology_score"] = parse_score(retry_response)
+                        except Exception as retry_exc:
+                            save_failed_request(
+                                failure_path, "score_parse_or_retry", retry_exc,
+                                text_id=int(texts.at[i, "text_id"]),
+                            )
+                            print(f"Score for text_id {texts.at[i, 'text_id']} remains pending; saved for retry.", flush=True)
                     texts.to_csv(text_path, index=False)
-                    raise RuntimeError(f"Scoring failed for text_id {texts.at[i, 'text_id']}; progress saved: {exc}") from exc
-                texts.to_csv(text_path, index=False)
-                print(f"Scored {texts.ideology_score.notna().sum()}/{len(texts)}", flush=True)
+                    if pd.notna(texts.at[i, "ideology_score"]):
+                        print(f"Scored {texts.ideology_score.notna().sum()}/{len(texts)}", flush=True)
 
         rng = random.Random(args.seed)
         content = texts.set_index("text_id")["text"].to_dict()
@@ -307,25 +410,56 @@ def main():
                 wave.append((a, b))
             if not wave:
                 break
-            # One text appears at most once per wave; local model requests run sequentially on the GPU.
-            for a, b in wave:
-                try:
-                    decision = compare_pair(model, tokenizer, str(content[a]), str(content[b]))
-                except Exception as exc:
-                    texts.to_csv(text_path, index=False)
+            # A wave is a matching; each batch contains independent prompts with no shared context.
+            for start in range(0, len(wave), args.batch_size):
+                pair_batch = wave[start:start + args.batch_size]
+                pair_results = generate_answers_resilient(
+                    model,
+                    tokenizer,
+                    PAIRWISE_PROMPT,
+                    [json.dumps({"A": content[a], "B": content[b]}, ensure_ascii=False) for a, b in pair_batch],
+                    2048,
+                )
+                for (a, b), (response, generation_error) in zip(pair_batch, pair_results):
+                    if generation_error is not None:
+                        save_failed_request(
+                            failure_path, "pair_generation", generation_error,
+                            text_a_id=a, text_b_id=b,
+                        )
+                        used.add(tuple(sorted((a, b))))
+                        print(f"Pair {a}/{b} failed; skipping it for this run and saving it for a later retry.", flush=True)
+                        continue
+                    try:
+                        decision = parse_decision(response)
+                    except Exception:
+                        print(f"No final choice for pair {a}/{b} within 2048 tokens; retrying with a larger reasoning budget.", flush=True)
+                        retry_prompt = json.dumps({"A": content[a], "B": content[b]}, ensure_ascii=False)
+                        retry_response, retry_error = generate_answers_resilient(
+                            model, tokenizer, PAIRWISE_PROMPT, [retry_prompt], RECOVERY_MAX_NEW_TOKENS
+                        )[0]
+                        try:
+                            if retry_error is not None:
+                                raise retry_error
+                            decision = parse_decision(retry_response)
+                        except Exception as retry_exc:
+                            save_failed_request(
+                                failure_path, "pair_parse_or_retry", retry_exc,
+                                text_a_id=a, text_b_id=b,
+                            )
+                            used.add(tuple(sorted((a, b))))
+                            print(f"Pair {a}/{b} still has no valid choice; skipping it for this run.", flush=True)
+                            continue
+                    winner = a if decision == "A" else b if decision == "B" else None
+                    records.append({"text_A_id": a, "text_B_id": b, "decision": decision,
+                                    "more_right_text_id": winner, "model": args.model,
+                                    "reasoning_effort": "thinking", "reasoning_mode": REASONING_MODE,
+                                    "request_mode": "single_pair"})
+                    used.add(tuple(sorted((a, b))))
+                    if winner is not None:
+                        loser = b if decision == "A" else a
+                        graph.add_edge(loser, winner, request_mode="single_pair")
                     pd.DataFrame(records).to_csv(pair_path, index=False)
-                    raise RuntimeError(f"Comparison failed for pair {a}/{b}; saved completed progress: {exc}") from exc
-                winner = a if decision == "A" else b if decision == "B" else None
-                records.append({"text_A_id": a, "text_B_id": b, "decision": decision,
-                                "more_right_text_id": winner, "model": args.model,
-                                "reasoning_effort": "thinking", "reasoning_mode": REASONING_MODE,
-                                "request_mode": "single_pair"})
-                used.add(tuple(sorted((a, b))))
-                if winner is not None:
-                    loser = b if decision == "A" else a
-                    graph.add_edge(loser, winner, request_mode="single_pair")
-                pd.DataFrame(records).to_csv(pair_path, index=False)
-                print(f"Compared {len(records)}/{target}", flush=True)
+                    print(f"Compared {len(records)}/{target}", flush=True)
             if len(used) == used_before_round:
                 break
 
@@ -343,7 +477,10 @@ def main():
     }
     uncovered = sorted(set(ids) - compared_ids)
     if uncovered:
-        raise RuntimeError(f"Could not include every text in a successful comparison. Uncovered text IDs: {uncovered}")
+        print(f"Coverage incomplete because some requests failed. Text IDs without a successful pair: {uncovered}", flush=True)
+    missing_scores = texts.loc[texts.ideology_score.isna(), "text_id"].astype(int).tolist()
+    if missing_scores:
+        print(f"Some scores remain pending for a later resume: {missing_scores}", flush=True)
     if len(records) < target:
         print(f"Pair pool exhausted: completed {len(records)}/{target} successful comparisons.", flush=True)
     else:

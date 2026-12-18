@@ -13,4 +13,5 @@ source ~/venvs/political-pairs/bin/activate
 python ~/01_compare_texts_qwen.py \
   --input ~/ideological_luna_results.csv \
   --output ~/comparisons_qwen \
-  --max-comparisons "${MAX_COMPARISONS:-5000}"
+  --max-comparisons "${MAX_COMPARISONS:-5000}" \
+  --batch-size "${BATCH_SIZE:-4}"

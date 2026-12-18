@@ -10,6 +10,7 @@ This project prepares excerpts from the US Congressional Record, filters texts t
 - `src/03_comparision/01_compare_texts.py`: initial ideology scores and pairwise comparisons with GPT-6 Luna.
 - `src/03_comparision/01_compare_texts_qwen.py`: the same pairwise workflow with local Qwen inference.
 - `src/03_comparision/04_compare_pairwise_models.py`: aligns shared Luna/Qwen pairs and reports decision agreement.
+- `src/03_comparision/99_reconstruct_graph.py`: rebuilds Luna and/or Qwen graph artifacts from saved CSVs without loading either model or using a GPU.
 - `src/03_comparision/02_test_position_bias.py`: checks whether reversing pair order changes the result.
 - `src/03_comparision/03_visualize_comparison_graph.py`: creates ranking diagnostics from the saved graph and comparison CSVs.
 - `data/raw/`: downloaded source data.
@@ -133,7 +134,22 @@ Each completed comparison is saved as soon as its request returns, and a run can
 
 ### Run the same pairwise comparison with Qwen
 
-`src/03_comparision/01_compare_texts_qwen.py` reads the Luna results and uses the same `luna_label=YES` texts as the Luna pairwise job. This keeps the text pool and IDs aligned, so the two `comparisons.csv` files can be compared directly. Qwen3-14B runs in thinking mode for both its independent 0–100 scores and A/B/TIE/UNCLEAR pair decisions. Inference runs locally on the Euler GPU; pairs are processed sequentially and saved one by one. The script resumes from its existing CSVs, preserves IDs and scores, appends new texts, and skips pairs already evaluated. It prioritizes texts with no successful comparison and stops with an error if the target is too low to include every text at least once. Its results are stored in `comparisons_qwen/`.
+`src/03_comparision/01_compare_texts_qwen.py` reads the Luna results and uses the same `luna_label=YES` texts as the Luna pairwise job. This keeps the text pool and IDs aligned, so the two `comparisons.csv` files can be compared directly. Qwen3-14B runs in thinking mode for both its independent 0–100 scores and A/B/TIE/UNCLEAR pair decisions. Inference runs locally on the Euler GPU in batches of four independent prompts by default; the prompts do not share context, and sampling remains disabled. Set `BATCH_SIZE` when submitting the job, or lower it if GPU memory is insufficient. Use `BATCH_SIZE=1` for one-at-a-time inference if you want to minimize any numerical differences caused by batching. If a batch fails, the script splits it into smaller batches; invalid final answers get a longer retry. Persistent per-text or per-pair failures are written to `failed_requests.csv` and skipped for the current run so the rest can continue. Missing scores remain blank and are retried on a later run. The script saves each response, resumes from its existing CSVs, preserves IDs and scores, appends new texts, and skips pairs already evaluated. It prioritizes texts with no successful comparison and warns if errors prevented complete text coverage. Its results are stored in `comparisons_qwen/`.
+
+If a job ends before writing the graph artifacts, reconstruct them from the saved CSVs without loading either model. From the repository root, this rebuilds both local result folders when present:
+
+```powershell
+python ./src/03_comparision/99_reconstruct_graph.py
+```
+
+To rebuild only one folder, pass `--directory`. Repeat the option to rebuild multiple folders. On Euler, point it at the directory used by the corresponding Luna or Qwen job, for example:
+
+```bash
+python ~/99_reconstruct_graph.py --directory ~/comparisons_qwen
+python ~/99_reconstruct_graph.py --directory ~/comparisons
+```
+
+The script reads `texts.csv` and `comparisons.csv`, then overwrites `comparison_graph.pkl`, `comparison_graph.graphml`, and `comparison_graph.png` in that same results folder. It retains every text as a graph node, including texts with no completed decisive comparison; only A/B decisions create directed edges, while TIE and UNCLEAR do not.
 
 Copy the script, job file, and current Luna results to Euler:
 
